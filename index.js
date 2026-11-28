@@ -26,6 +26,7 @@ if(!UUID){ UUID = newUuid(); store.set(uuidKey,UUID); }
 let NAME = store.get(nameKey) || "";
 let STATE=null, CH=[], ICONS={}, LOCKED=false; // LOCKED: server says questions are hidden from this (unregistered) visitor
 let OFFSET=0, LAST_PHASE="", BOARD_SIG="", CH_SIG="", holdTimer=0, lastFocus=null, lastFocusId="";
+let LAST_SB=null, CH_PHASE="", CH_READY=false, chInFlight=0, CH_RETRY=0, LAST_CH_FETCH=0, pollTimer=0, SB_FALLBACK_UNTIL=0;
 const serverNow=()=>Date.now()+OFFSET; // server-time clock (offset measured from /state)
 
 async function api(path,opts={}){
@@ -99,12 +100,13 @@ function forgetIdentity(note){
   loadBoard().catch(()=>{});
 }
 // Reconcile with the server so an admin rename/removal or a scoreboard reset can't leave a player stuck on a dead identity.
+// Called only when our name is missing from the scoreboard (that's what a rename/removal/reset looks like), not on a timer.
 // Only an explicit {registered:false} counts — a bare 404 (e.g. an older Worker without /me) never wipes anyone.
 async function loadMe(){
   if(!NAME) return;
   try{
     const j=await api("/me",{headers:{"X-Player-Id":UUID}});
-    if(j.name && j.name!==NAME){ NAME=j.name; store.set(nameKey,NAME); BOARD_SIG=""; renderIdbar(); loadBoard().catch(()=>{}); }
+    if(j.name && j.name!==NAME){ NAME=j.name; store.set(nameKey,NAME); BOARD_SIG=""; renderIdbar(); if(LAST_SB) renderBoard(LAST_SB); }
   }catch(e){ if(e.data && e.data.registered===false) forgetIdentity("Your username was removed. Pick one again."); }
 }
 
@@ -127,19 +129,38 @@ async function loadState(){
   STATE=await api("/state");
   OFFSET=STATE.now-Date.now();
   $("#evname").textContent=STATE.name||"(unnamed event)";
-  LAST_PHASE=STATE.phase;
-  paintClock();
+  paintClock(); // a phase change this reveals (e.g. "End now") is picked up by tick()
 }
-// The 1 Hz clock runs locally (no network). A phase flip (start/end) triggers exactly one refresh.
+// The 1 Hz clock runs locally (no network). A phase flip (start/end) reloads the challenges and the board: 2 calls.
 function tick(){
   if(document.hidden||!STATE) return;
   const p=phaseNow();
   paintClock();
-  if(p!==LAST_PHASE){ LAST_PHASE=p; STATE.phase=p; refresh(); }
+  if(p!==LAST_PHASE){ LAST_PHASE=p; STATE.phase=p; Promise.all([loadChallenges(),loadBoard()]).catch(()=>{}); schedulePoll(); }
+}
+// /scoreboard = leaderboard + chart + schedule + per-challenge solve counts in one edge-cached call.
+// An older Worker without it (Pages can go live before the Worker deploy finishes) gets the old endpoints for 5 min.
+async function fetchScoreboard(){
+  if(Date.now()>=SB_FALLBACK_UNTIL){
+    try{ return await api("/scoreboard"); }
+    catch(e){ if(e.status!==404) throw e; SB_FALLBACK_UNTIL=Date.now()+300000; }
+  }
+  const [b,tl]=await Promise.all([api("/leaderboard"),api("/timeline").catch(()=>({}))]);
+  const ev=tl.event&&tl.event.start?{name:STATE?STATE.name:"",start:tl.event.start,end:tl.event.end}:null;
+  return {board:b.board, solves:tl.solves||[], event:ev, counts:null, legacy:true};
 }
 async function loadBoard(){
-  const j=await api("/leaderboard");
-  loadScoreboard(j).catch(()=>{}); // reuse this response for the chart instead of fetching /leaderboard a second time
+  const sb=await fetchScoreboard();
+  LAST_SB=sb;
+  renderBoard(sb);
+  drawChart(sb);
+  // the admin changed the schedule: re-read /state (uncached) rather than trust a cached copy of it
+  if(STATE && sb.event && (sb.event.start!==STATE.start || sb.event.end!==STATE.end || sb.event.name!==STATE.name)) loadState().catch(()=>{});
+  applyCounts(sb.counts);
+  if(sb.legacy && Date.now()-LAST_CH_FETCH>30000) loadChallenges().catch(()=>{}); // old Worker: no counts, so poll the old way
+  if(NAME && !sb.board.some(b=>b.name===NAME)) loadMe(); // renamed, removed or reset by the admin (or the cached board is a few seconds old)
+}
+function renderBoard(j){
   $("#lbTotal").textContent=j.board.length?" ("+j.board.length+")":"";
   const sig=NAME+"|"+JSON.stringify(j.board);
   if(sig===BOARD_SIG) return; BOARD_SIG=sig; // nothing changed: skip the table rebuild
@@ -167,16 +188,26 @@ function fmtTick(ms){ const d=new Date(ms); const p=n=>String(n).padStart(2,"0")
 function niceMax(n){ if(n<=0)return 10; const mag=Math.pow(10,Math.floor(Math.log10(n)));
   const norm=n/mag; const step=norm<=1?1:norm<=2?2:norm<=5?5:10; return step*mag; }
 
-async function loadScoreboard(board){
-  try{
-    const tl=await api("/timeline");
-    const solves=(tl.solves||[]).slice().sort((a,b)=>a.ts_ms-b.ts_ms);
-    const byName=Object.create(null); // no prototype: a player named "constructor" or "toString" would otherwise break the chart
-    solves.forEach(s=>{(byName[s.name]=byName[s.name]||[]).push(s);});
-    const top=board.board.filter(b=>b.solves>0).slice(0,10);
-    $("#sbMsg").textContent = board.board.length ? board.board.length+" player"+(board.board.length===1?"":"s") : "";
-    drawWorm(top, byName, tl.event||{}, solves);
-  }catch(e){ /* leave prior chart in place on transient error */ }
+function drawChart(sb){
+  const solves=(sb.solves||[]).slice().sort((a,b)=>a.ts_ms-b.ts_ms);
+  const byName=Object.create(null); // no prototype: a player named "constructor" or "toString" would otherwise break the chart
+  solves.forEach(s=>{(byName[s.name]=byName[s.name]||[]).push(s);});
+  const top=sb.board.filter(b=>b.solves>0).slice(0,10);
+  $("#sbMsg").textContent = sb.board.length ? sb.board.length+" player"+(sb.board.length===1?"":"s") : "";
+  drawWorm(top, byName, sb.event||{}, solves);
+}
+// Tile points follow other players' solves via the scoreboard's counts, so /challenges isn't polled.
+function applyCounts(counts){
+  if(!counts||!CH_READY||chInFlight) return;
+  const has=(id)=>Object.prototype.hasOwnProperty.call(counts,id);
+  if(Object.keys(counts).length!==CH.length||CH.some(c=>!has(c.id))){ loadChallenges().catch(()=>{}); return; } // a challenge was added or removed
+  let changed=false;
+  CH.forEach(c=>{
+    if(c.initial===undefined) return;
+    const n=counts[c.id], v=Math.max(c.minimum,c.initial-Math.max(0,c.decay)*n); // same formula as the Worker's currentValue()
+    if(n!==c.solves||v!==c.value){ c.solves=n; c.value=v; changed=true; }
+  });
+  if(changed) renderChallenges();
 }
 function drawWorm(top, byName, event, allSolves){
   const svg=$("#sbChart");
@@ -237,13 +268,25 @@ function drawWorm(top, byName, event, allSolves){
     <span style="width:10px;height:10px;border-radius:2px;background:${SB_COLORS[i%SB_COLORS.length]};display:inline-block"></span>${esc(b.name)} <span class="sub">(${b.score})</span></span>`).join("");
 }
 
+// Fetched on load, at start/end, after joining or solving, and on tab return; not polled.
 async function loadChallenges(){
-  const note=$("#chNote"), cats=$("#cats");
-  const j=await api("/challenges",{headers:{"X-Player-Id":UUID}}); // header, not ?uuid=: the id is the player's only credential and URLs end up in logs
-  CH=j.challenges; ICONS=j.icons||{}; const icons=ICONS; LOCKED=!!j.locked;
-  const sig=(STATE?STATE.phase:"")+"|"+JSON.stringify(j);
+  let j;
+  chInFlight++;
+  try{ j=await api("/challenges",{headers:{"X-Player-Id":UUID}}); } // header, not ?uuid=: the id is the player's only credential and URLs end up in logs
+  finally{ chInFlight--; }
+  LAST_CH_FETCH=Date.now();
+  CH=j.challenges; ICONS=j.icons||{}; LOCKED=!!j.locked; CH_PHASE=j.phase; CH_READY=true;
+  // Right at the start or end this tab's clock can be a moment ahead of the server's. Nothing polls /challenges any
+  // more, so ask again shortly instead of leaving the questions hidden until the next tab return.
+  const want=STATE?phaseNow():"unset";
+  if(want!=="unset" && j.phase!==want && CH_RETRY<5){ CH_RETRY++; setTimeout(()=>loadChallenges().catch(()=>{}),2000); } else CH_RETRY=0;
+  renderChallenges();
+}
+function renderChallenges(){
+  const note=$("#chNote"), cats=$("#cats"), icons=ICONS;
+  const sig=CH_PHASE+"|"+(STATE?STATE.phase:"")+"|"+LOCKED+"|"+JSON.stringify(CH)+"|"+JSON.stringify(ICONS);
   if(sig===CH_SIG) return; CH_SIG=sig; // nothing changed: skip the DOM rebuild
-  if(j.phase==="pre"||j.phase==="unset"){ note.textContent = j.phase==="pre"?"Challenges unlock when the event starts.":"No event scheduled yet."; cats.innerHTML=""; $("#chTotal").textContent=""; return; }
+  if(CH_PHASE==="pre"||CH_PHASE==="unset"){ note.textContent = CH_PHASE==="pre"?"Challenges unlock when the event starts.":"No event scheduled yet."; cats.innerHTML=""; $("#chTotal").textContent=""; return; }
   note.textContent="";
   $("#chTotal").textContent=" ("+CH.length+")";
   const groups=Object.create(null);
@@ -348,8 +391,8 @@ async function doSubmit(id){
     const j=await api("/submit",{method:"POST",body:JSON.stringify({uuid:UUID,challenge_id:id,answer})});
     if(j.correct){
       m.className="msg ok"; m.textContent = j.scored?`Correct! +${j.points}`:"Correct (practice — event over, 0 pts)";
-      await loadChallenges(); await loadBoard();
-      const c=CH.find(x=>x.id===id); if(c){c.solved=true;}
+      const c=CH.find(x=>x.id===id); if(c){c.solved=true; renderChallenges();}
+      await loadBoard(); // its counts update this tile's points; no /challenges refetch needed
       setTimeout(()=>{closeModal();},900);
     }else{
       m.className="msg bad";
@@ -423,18 +466,24 @@ function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 function linkify(s){ // escape first, then link; stop at escaped quote/angle entities so they can never end up inside an href
   return esc(s).replace(/(https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)\S)+)/g,'<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'); }
 
+// Full refresh (load and tab return): /state + /scoreboard + /challenges = 3 calls.
 let LAST_REFRESH=0;
-async function refresh(){ LAST_REFRESH=Date.now(); try{ await loadState(); await Promise.all([loadBoard(),loadChallenges(),loadMe()]); }catch(e){ console.error(e); } }
+async function refresh(){
+  LAST_REFRESH=Date.now();
+  try{ await loadState(); LAST_PHASE=phaseNow(); await Promise.all([loadBoard(),loadChallenges()]); }catch(e){ console.error(e); }
+  schedulePoll();
+}
+// The only timer that hits the network is the scoreboard, and its pace follows the phase: scores only move while
+// live, and are frozen after the end. The clock ticks locally, and nothing polls while the tab is hidden.
+const POLL_MS={live:15000,pre:60000,unset:60000,post:300000};
+function schedulePoll(){
+  clearTimeout(pollTimer);
+  pollTimer=setTimeout(()=>{ (document.hidden?Promise.resolve():loadBoard()).catch(()=>{}).finally(schedulePoll); }, POLL_MS[phaseNow()]||60000);
+}
 renderIdbar();
 refresh();
-// Polling is deliberately light (free-tier friendly): the clock ticks locally, /state is re-read once a minute,
-// and nothing polls while the tab is hidden.
-const quiet=(fn)=>()=>{ if(!document.hidden) Promise.resolve().then(fn).catch(()=>{}); };
 setInterval(tick,1000);
-setInterval(quiet(()=>Promise.all([loadState(),loadMe()])),60000);
-setInterval(quiet(loadBoard),15000);      // also redraws the chart (/timeline is edge-cached)
-setInterval(quiet(loadChallenges),30000);
-// Coming back to the tab refreshes at most once per 15 s. A class shares one IP, and each refresh is 5 API calls on
+// Coming back to the tab refreshes at most once per 15 s. A class shares one IP, and each refresh is 3 API calls on
 // that IP's rate-limit counter, so students flipping between research tabs and this one would add up fast.
 // A start/end that happened while the tab was hidden still refreshes at once (tick() catches the phase flip).
 const REFOCUS_MIN_MS=15000;

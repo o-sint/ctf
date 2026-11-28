@@ -161,28 +161,45 @@ async function scoreMaps(env) {
   return { chBy, valBy, nBy };
 }
 
-async function getLeaderboard(env) {
-  const [chs, solves, hints, users] = (await env.DB.batch([
+// Everything the player page polls, in one edge-cached payload (one D1 batch):
+//  - board:  the leaderboard
+//  - solves: the chart's points (empty until the event starts)
+//  - event:  name/start/end, so an edited schedule ("End now") reaches every open tab without polling /state
+//  - counts: scored solves per active challenge (null until the event starts, since it would list challenge ids),
+//            so the page recomputes tile points itself instead of polling /challenges
+async function getScoreboard(env) {
+  const [conf, chs, solves, hints, users] = (await env.DB.batch([
+    env.DB.prepare("SELECT key, value FROM config WHERE key IN ('event_name','event_start','event_end')"),
     env.DB.prepare("SELECT id,initial,minimum,decay FROM challenges WHERE active=1"),
     env.DB.prepare("SELECT uuid, challenge_id, ts_ms, scored FROM solves WHERE scored=1 ORDER BY ts_ms, rowid"),
     env.DB.prepare("SELECT h.uuid, SUM(c.hint_cost) c FROM hint_unlocks h JOIN challenges c ON c.id=h.challenge_id GROUP BY h.uuid"),
     env.DB.prepare("SELECT uuid, name FROM users"),
   ])).map((r) => r.results);
-  const chBy = dict(); chs.forEach((c) => (chBy[c.id] = c));
+  const c = dict(); conf.forEach((r) => (c[r.key] = r.value));
+  const event = { name: cfgGet(c, "event_name", ""), start: Number(cfgGet(c, "event_start", 0)), end: Number(cfgGet(c, "event_end", 0)) };
+  const phase = phaseFrom(event.start, event.end, Date.now());
+  const chBy = dict(); chs.forEach((ch) => (chBy[ch.id] = ch));
   const pts = awardPoints(chBy, solves);
-  const score = dict(), last = dict(), cnt = dict(); // keyed by player id, which the player picks
-  users.forEach((u) => { score[u.uuid] = 0; last[u.uuid] = 0; cnt[u.uuid] = 0; });
-  for (let i = 0; i < solves.length; i++) {
-    const s = solves[i];
-    if (!(s.uuid in score) || !(s.challenge_id in chBy)) continue;
+  const counts = dict(); chs.forEach((ch) => (counts[ch.id] = 0));
+  const name = dict(), score = dict(), last = dict(), cnt = dict(); // keyed by player id, which the player picks
+  users.forEach((u) => { name[u.uuid] = u.name; score[u.uuid] = 0; last[u.uuid] = 0; cnt[u.uuid] = 0; });
+  const timeline = [];
+  solves.forEach((s, i) => {
+    if (!(s.challenge_id in chBy)) return;
+    counts[s.challenge_id]++; // same count /challenges uses for `value`
+    if (!(s.uuid in score)) return;
     score[s.uuid] += pts[i]; cnt[s.uuid]++;
     if (s.ts_ms > last[s.uuid]) last[s.uuid] = s.ts_ms;
-  }
+    timeline.push({ name: name[s.uuid], ts_ms: s.ts_ms, points: pts[i] });
+  });
   hints.forEach((h) => { if (h.uuid in score) score[h.uuid] -= h.c || 0; });
-  return users
+  const board = users
     .map((u) => ({ name: u.name, score: score[u.uuid], solves: cnt[u.uuid], last: last[u.uuid] }))
     .sort((a, b) => b.score - a.score || (a.last || BIG) - (b.last || BIG) || a.name.localeCompare(b.name));
+  const open = phase === "live" || phase === "post";
+  return { phase, event, board, solves: open ? timeline : [], counts: open ? counts : null };
 }
+const getLeaderboard = async (env) => (await getScoreboard(env)).board;
 
 // ---------- public ----------
 async function getState(env) {
@@ -208,22 +225,10 @@ async function getMe(req, env) {
   return u ? json({ name: u.name, registered: true }) : err("not registered", 404, { registered: false });
 }
 
+// /leaderboard and /timeline are what older cached copies of the page poll; both are now cut from getScoreboard.
 async function getTimeline(env) {
-  const now = Date.now();
-  const c = await getConfig(env, ["event_start", "event_end"]);
-  const start = Number(cfgGet(c, "event_start", 0)), end = Number(cfgGet(c, "event_end", 0));
-  const phase = phaseFrom(start, end, now);
-  if (phase === "pre" || phase === "unset") return { phase, event: {}, solves: [] };
-  const [{ chBy }, rows] = await Promise.all([
-    scoreMaps(env),
-    env.DB.prepare("SELECT u.name, s.challenge_id, s.ts_ms, s.scored FROM solves s JOIN users u ON u.uuid=s.uuid WHERE s.scored=1 ORDER BY s.ts_ms, s.rowid").all(),
-  ]);
-  const pts = awardPoints(chBy, rows.results);
-  return {
-    phase,
-    event: { start, end },
-    solves: rows.results.map((s, i) => ({ name: s.name, ts_ms: s.ts_ms, points: pts[i] })),
-  };
+  const s = await getScoreboard(env);
+  return { phase: s.phase, event: s.counts ? { start: s.event.start, end: s.event.end } : {}, solves: s.solves };
 }
 
 function iconFor(category, overrides) {
@@ -270,6 +275,7 @@ async function getChallenges(req, env) {
       return { // NOTE: no `answers`/`solution` here — never sent to players
         id: ch.id, category: ch.category, title: ch.title, prompt: locked ? "" : ch.prompt,
         value: currentValue(ch, nBy[ch.id] || 0), solves: nBy[ch.id] || 0,
+        initial: ch.initial, minimum: ch.minimum, decay: ch.decay, // lets the page recompute `value` from /scoreboard counts
         has_hint: !!(ch.hint && ch.hint.trim()), hint_cost: ch.hint_cost,
         hint: ch.hint && !locked && (hinted.has(ch.id) || phase === "post") ? ch.hint : null, // hints are free once the event is over
         solved: solved.has(ch.id),
@@ -623,7 +629,7 @@ async function admin(req, env, bust, p, body) {
 // Edge cache (Cache API) for the two public, all-player endpoints. Busted on any change so a
 // join / solve / rename shows up immediately; browsers always get no-store so a refetch is never stale.
 const cacheKey = (req, path) => new Request(new URL("/api" + path, req.url).href);
-const CACHED = ["/leaderboard", "/timeline"];
+const CACHED = ["/scoreboard", "/leaderboard", "/timeline"];
 // Joins, renames and self-removals are unlimited, so a loop of them could turn every player's poll into a cache
 // miss (a full D1 recompute). Their busts are therefore rate-limited per isolate. A skipped bust only means the
 // edge copy (max-age 5 s) is a few seconds stale. Solves and hint unlocks happen at most once per player per
@@ -665,6 +671,7 @@ async function handle(req, env, ctx) {
   if (m === "GET") {
     if (p === "/state") return await getState(env);
     if (p === "/me") return await getMe(req, env);
+    if (p === "/scoreboard") return await cachedJson(req, ctx, p, () => getScoreboard(env));
     if (p === "/leaderboard") return await cachedJson(req, ctx, p, async () => ({ board: await getLeaderboard(env) }));
     if (p === "/timeline") return await cachedJson(req, ctx, p, () => getTimeline(env));
     if (p === "/challenges") return await getChallenges(req, env);
