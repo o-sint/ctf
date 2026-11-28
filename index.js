@@ -423,7 +423,8 @@ function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 function linkify(s){ // escape first, then link; stop at escaped quote/angle entities so they can never end up inside an href
   return esc(s).replace(/(https?:\/\/(?:(?!&(?:quot|#39|lt|gt);)\S)+)/g,'<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'); }
 
-async function refresh(){ try{ await loadState(); await Promise.all([loadBoard(),loadChallenges(),loadMe()]); }catch(e){ console.error(e); } }
+let LAST_REFRESH=0;
+async function refresh(){ LAST_REFRESH=Date.now(); try{ await loadState(); await Promise.all([loadBoard(),loadChallenges(),loadMe()]); }catch(e){ console.error(e); } }
 renderIdbar();
 refresh();
 // Polling is deliberately light (free-tier friendly): the clock ticks locally, /state is re-read once a minute,
@@ -433,4 +434,8 @@ setInterval(tick,1000);
 setInterval(quiet(()=>Promise.all([loadState(),loadMe()])),60000);
 setInterval(quiet(loadBoard),15000);      // also redraws the chart (/timeline is edge-cached)
 setInterval(quiet(loadChallenges),30000);
-document.addEventListener("visibilitychange",()=>{ if(!document.hidden) refresh(); });
+// Coming back to the tab refreshes at most once per 15 s. A class shares one IP, and each refresh is 5 API calls on
+// that IP's rate-limit counter, so students flipping between research tabs and this one would add up fast.
+// A start/end that happened while the tab was hidden still refreshes at once (tick() catches the phase flip).
+const REFOCUS_MIN_MS=15000;
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden && Date.now()-LAST_REFRESH>REFOCUS_MIN_MS) refresh(); });
