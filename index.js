@@ -112,14 +112,15 @@ function phaseNow(){
   const t=serverNow();
   return t<STATE.start?"pre":t>STATE.end?"post":"live";
 }
+const fmtLocal=(ms)=>new Date(ms).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"});
 function paintClock(){
   if(!STATE) return;
-  const p=phaseNow(), ph=$("#phase"), c=$("#clock"), t=serverNow();
+  const p=phaseNow(), ph=$("#phase"), c=$("#clock"), lt=$("#localTime"), t=serverNow();
   ph.className="pill "+p;
-  if(p==="pre"){ph.textContent="starts soon"; c.textContent=fmt(STATE.start-t);}
-  else if(p==="live"){ph.textContent="LIVE"; c.textContent=fmt(STATE.end-t);}
-  else if(p==="post"){ph.textContent="ended"; c.textContent="00:00:00";}
-  else{ph.textContent="not scheduled"; c.textContent="--:--:--";}
+  if(p==="pre"){ph.textContent="starts soon"; c.textContent=fmt(STATE.start-t); lt.textContent="["+fmtLocal(STATE.start)+"]";}
+  else if(p==="live"){ph.textContent="LIVE"; c.textContent=fmt(STATE.end-t); lt.textContent="["+fmtLocal(STATE.end)+"]";}
+  else if(p==="post"){ph.textContent="ended"; c.textContent="00:00:00"; lt.textContent="";}
+  else{ph.textContent="not scheduled"; c.textContent="--:--:--"; lt.textContent="";}
 }
 async function loadState(){
   STATE=await api("/state");
