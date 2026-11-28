@@ -1,7 +1,7 @@
 // OSINT CTF API — Cloudflare Worker (module syntax)
 // Bindings : env.DB (D1)
 // Secrets  : BOOTSTRAP_KEY (optional; admin-token recovery — delete it after first run)
-// Vars     : MAX_USERS (default 300), ALLOWED_ORIGIN (optional; only if the API is called cross-origin)
+// Vars     : MAX_USERS (default 1000), ALLOWED_ORIGIN (optional; only if the API is called cross-origin)
 // NOTE: answers are stored as editable plaintext on the challenge row. They are
 // returned ONLY by GET /api/admin/challenges (bearer-token protected) and never
 // to any player endpoint. The answer key is therefore as secret as the admin token.
@@ -303,7 +303,7 @@ async function register(env, bust, b) {
       return err("wrong access code", 403);
     }
     const { n } = await env.DB.prepare("SELECT COUNT(*) n FROM users").first();
-    if (n >= (Number(env.MAX_USERS) || 300)) return err("event is full", 403);
+    if (n >= (Number(env.MAX_USERS) || 1000)) return err("event is full", 403);
   }
   try {
     if (exists) await env.DB.prepare("UPDATE users SET name=?, name_lc=? WHERE uuid=?").bind(name, lc, uuid).run();
