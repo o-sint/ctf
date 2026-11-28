@@ -10,15 +10,15 @@ CNAME                  ctf.mishaal.us
 worker.js              API, grading, admin (Cloudflare Worker)
 schema.sql             D1 tables
 wrangler.toml          Worker + D1 + route
-challenges.sample.json 20 challenges, ready to bulk-load
 ```
+Challenge files (with answers) are **not** kept in this repo. GitHub Pages publishes every file here, so a committed answer file can be downloaded from the event site. `.gitignore` blocks `*challenges*.json`.
 
 ## Architecture
 - **Identity:** client UUID in `localStorage` is the real identity; username is a mutable label. Clear site data => lose your seat (by design).
 - **Answers:** stored as editable plaintext on the challenge row (one accepted answer per line), returned only by `GET /api/admin/challenges` behind the bearer token. Grading is server-side, so players never receive answers. See **Answer exposure** below.
 - **Scoring:** flat step -- the first solver gets `initial`; each later solver gets the previous solver's points minus `decay`, never below `minimum`. Points are fixed at solve time and never drop for earlier solvers.
-- **Gate:** before `start`, `/challenges` is empty and `/submit` refused. After `end`, submissions still validate for practice but score 0; the Reveal button serves `solution` text.
-- **Anti-brute:** per-user `attempts_max` (default 10) + `holdoff_ms` cooldown after each wrong answer, per challenge. Add Cloudflare rate-limiting on top (below).
+- **Gate:** before `start`, `/challenges` is empty and `/submit` refused. After `end`, players who joined before the end can still submit for practice (0 points), read hints for free, and use Reveal to see the `solution` text. Anyone who joins after the end only sees titles.
+- **Anti-brute:** per-user `attempts_max` (default 10) + `holdoff_ms` cooldown after each wrong answer, per challenge. Players can't remove themselves while the event is live, because removal resets their attempt counters (an admin still can). Add Cloudflare rate-limiting on top (below).
 
 ## Answer exposure (read this)
 Answers are plaintext in D1, so **the answer key is exactly as secret as your admin token.** Anyone with the token -- or who can read it from a machine where you've opened `admin.html` (it's in `sessionStorage` until the tab closes or you press Lock) -- can call `GET /api/admin/challenges` and read all answers. Players hitting the site/devtools/network still see nothing; only the admin endpoint exposes them. Practices: use a strong token, rotate it after class, and never open admin on machines students use. (Hashing would have kept a leaked token from revealing answers; you chose editable plaintext, which trades that wall for in-place editing.)
@@ -43,7 +43,7 @@ wrangler deploy
 
 ## First run
 1. Open `admin.html`. Under the gate, enter `BOOTSTRAP_KEY` + a new admin token (>=20 chars; use Generate) -> **Set token via bootstrap**, then unlock with it.
-2. **Bulk load challenges** -> paste/pick `challenges.sample.json` -> Upload.
+2. **Bulk load challenges** -> pick your challenges JSON (schema below; keep it outside this repo) -> Upload.
 3. **Event** -> name + start/end -> Save.
 
 ## Admin ops
@@ -63,7 +63,7 @@ wrangler deploy
 **Deploy order does not matter:** old and new Worker/page combinations were tested both ways. No schema change.
 
 ## Threat model
-No auth, but no forged solves (grading is server-side). A determined student can multi-account via fresh UUIDs -- acceptable for a class. Attempt caps + cooldown + rate limiting bound guessing of low-entropy answers. Classroom trainer, not a hardened public CTF.
+No auth, but no forged solves (grading is server-side). A determined student can multi-account via fresh UUIDs -- acceptable for a class, but it multiplies guesses (`MAX_USERS` x `attempts_max` per challenge), so avoid short numeric answers. Anyone with the join code can also script sign-ups to fill all `MAX_USERS` seats; a class behind one NAT IP makes per-IP limits weak here, so don't publish the code before class. Attempt caps + cooldown + rate limiting bound guessing of low-entropy answers. Classroom trainer, not a hardened public CTF.
 
 ## Challenge JSON schema
 ```json
@@ -79,10 +79,4 @@ No auth, but no forged solves (grading is server-side). A determined student can
   "solution": "shown after the event ends"
 }
 ```
-Matching normalization: NFKC -> trim -> lowercase -> collapse whitespace -> strip `flag{...}` -> drop trailing dots/spaces. Add variants (e.g. a trailing `?`) to `answers` as needed.
-
-## Data notes
-- 20 graded challenges (Part 1 x12, Part 3 x8). Add ~10 more for ~30.
-- Part 1 Q12 (crypto USD) had no answer -- omitted.
-- p1-13 (latest gophish contributor) is time-sensitive -- re-verify before each class.
-- Several answers rely on live third-party sites that rot; spot-check first.
+Matching normalization: NFKC -> trim -> lowercase -> collapse whitespace -> strip `flag{...}` -> drop trailing dots/spaces. Add variants (e.g. a trailing `?`) to `answers` as needed. Answers that rely on live third-party sites rot; spot-check them before each class.

@@ -89,7 +89,8 @@ async function promptName(v,code,errTarget){
 }
 async function removeMe(){
   if(!confirm("Remove your username and all your solves?")) return;
-  try{ await api("/unregister",{method:"POST",body:JSON.stringify({uuid:UUID})}); }catch(e){}
+  try{ await api("/unregister",{method:"POST",body:JSON.stringify({uuid:UUID})}); }
+  catch(e){ if(e.status===403){ alert(e.message); return; } } // refused (event is live): keep the identity. Other errors still clear it locally.
   forgetIdentity();
 }
 function forgetIdentity(note){
@@ -170,7 +171,7 @@ async function loadScoreboard(board){
   try{
     const tl=await api("/timeline");
     const solves=(tl.solves||[]).slice().sort((a,b)=>a.ts_ms-b.ts_ms);
-    const byName={};
+    const byName=Object.create(null); // no prototype: a player named "constructor" or "toString" would otherwise break the chart
     solves.forEach(s=>{(byName[s.name]=byName[s.name]||[]).push(s);});
     const top=board.board.filter(b=>b.solves>0).slice(0,10);
     $("#sbMsg").textContent = board.board.length ? board.board.length+" player"+(board.board.length===1?"":"s") : "";
@@ -238,14 +239,14 @@ function drawWorm(top, byName, event, allSolves){
 
 async function loadChallenges(){
   const note=$("#chNote"), cats=$("#cats");
-  const j=await api("/challenges?uuid="+encodeURIComponent(UUID));
+  const j=await api("/challenges",{headers:{"X-Player-Id":UUID}}); // header, not ?uuid=: the id is the player's only credential and URLs end up in logs
   CH=j.challenges; ICONS=j.icons||{}; const icons=ICONS; LOCKED=!!j.locked;
   const sig=(STATE?STATE.phase:"")+"|"+JSON.stringify(j);
   if(sig===CH_SIG) return; CH_SIG=sig; // nothing changed: skip the DOM rebuild
   if(j.phase==="pre"||j.phase==="unset"){ note.textContent = j.phase==="pre"?"Challenges unlock when the event starts.":"No event scheduled yet."; cats.innerHTML=""; $("#chTotal").textContent=""; return; }
   note.textContent="";
   $("#chTotal").textContent=" ("+CH.length+")";
-  const groups={};
+  const groups=Object.create(null);
   CH.forEach(c=>{(groups[c.category]=groups[c.category]||[]).push(c);});
   cats.innerHTML="";
   Object.keys(groups).sort().forEach(cat=>{

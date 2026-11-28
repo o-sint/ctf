@@ -66,6 +66,9 @@ function clampInt(v, def, lo, hi) {
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def;
 }
 const str = (v, max) => String(v ?? "").slice(0, max);
+// Lookup table with no prototype. Keys here come from player ids and names, and on a plain {} a key such as
+// "__proto__" hits Object.prototype instead of an own property (that let one player take rank #1 with score {}).
+const dict = () => Object.create(null);
 
 // Answer normalization for matching. Keep predictable; use multiple accepted
 // answers for real variants. (Storage keeps the admin's original text; both
@@ -120,10 +123,15 @@ function phaseFrom(start, end, now) {
   if (now > end) return "post";
   return "live";
 }
-async function phaseOf(env, now) {
+async function eventPhase(env, now) {
   const c = await getConfig(env, ["event_start", "event_end"]);
-  return phaseFrom(Number(cfgGet(c, "event_start", 0)), Number(cfgGet(c, "event_end", 0)), now);
+  const start = Number(cfgGet(c, "event_start", 0)), end = Number(cfgGet(c, "event_end", 0));
+  return { phase: phaseFrom(start, end, now), start, end };
 }
+const phaseOf = async (env, now) => (await eventPhase(env, now)).phase;
+// After the event ends, only players who joined before the end can still play (see getChallenges / getSolutions).
+// Worded without "register": the page treats a 403 mentioning "register" as "your username was removed".
+const LATE_MSG = "the event has ended; only players who joined before the end can do this";
 
 // ---------- scoring ----------
 function currentValue(ch, scoredSolves) {
@@ -133,7 +141,7 @@ function currentValue(ch, scoredSolves) {
 // Points are fixed at solve time: the Nth scored solver of a challenge gets value(N-1 earlier solves) and keeps it.
 // `rows` must be ordered by (ts_ms, rowid). Derived from solve order, so no schema change is needed.
 function awardPoints(chBy, rows) {
-  const seen = {};
+  const seen = dict();
   return rows.map((s) => {
     const ch = chBy[s.challenge_id];
     if (!ch || s.scored === 0) return 0;
@@ -147,8 +155,8 @@ async function scoreMaps(env) {
     env.DB.prepare("SELECT * FROM challenges WHERE active=1"),
     env.DB.prepare("SELECT challenge_id, COUNT(*) n FROM solves WHERE scored=1 GROUP BY challenge_id"),
   ])).map((r) => r.results);
-  const nBy = {}; solves.forEach((r) => (nBy[r.challenge_id] = r.n));
-  const valBy = {}, chBy = {};
+  const nBy = dict(); solves.forEach((r) => (nBy[r.challenge_id] = r.n));
+  const valBy = dict(), chBy = dict();
   for (const ch of chs) { chBy[ch.id] = ch; valBy[ch.id] = currentValue(ch, nBy[ch.id] || 0); }
   return { chBy, valBy, nBy };
 }
@@ -160,9 +168,9 @@ async function getLeaderboard(env) {
     env.DB.prepare("SELECT h.uuid, SUM(c.hint_cost) c FROM hint_unlocks h JOIN challenges c ON c.id=h.challenge_id GROUP BY h.uuid"),
     env.DB.prepare("SELECT uuid, name FROM users"),
   ])).map((r) => r.results);
-  const chBy = {}; chs.forEach((c) => (chBy[c.id] = c));
+  const chBy = dict(); chs.forEach((c) => (chBy[c.id] = c));
   const pts = awardPoints(chBy, solves);
-  const score = {}, last = {}, cnt = {};
+  const score = dict(), last = dict(), cnt = dict(); // keyed by player id, which the player picks
   users.forEach((u) => { score[u.uuid] = 0; last[u.uuid] = 0; cnt[u.uuid] = 0; });
   for (let i = 0; i < solves.length; i++) {
     const s = solves[i];
@@ -250,10 +258,10 @@ async function getChallenges(req, env) {
   const endMs = phase === "post" ? Number(await cfg(env, "event_end", 0)) : 0;
   const registered = !!(res[6] && res[6].length) && (phase !== "post" || res[6][0].created_ms <= endMs);
   const locked = (phase === "live" || phase === "post") && !registered;
-  const nBy = {}; res[1].forEach((r) => (nBy[r.challenge_id] = r.n));
+  const nBy = dict(); res[1].forEach((r) => (nBy[r.challenge_id] = r.n));
   const overrides = parseOverrides(res[2][0] && res[2][0].value);
   const solved = new Set((res[3] || []).map((r) => r.challenge_id));
-  const att = {}; (res[4] || []).forEach((r) => (att[r.challenge_id] = r));
+  const att = dict(); (res[4] || []).forEach((r) => (att[r.challenge_id] = r));
   const hinted = new Set((res[5] || []).map((r) => r.challenge_id));
   const list = res[0]
     .sort((a, b) => a.category.localeCompare(b.category) || a.sort - b.sort || a.title.localeCompare(b.title))
@@ -269,7 +277,7 @@ async function getChallenges(req, env) {
         holdoff_until: at ? at.last_ms + ch.holdoff_ms : 0,
       };
     });
-  const icons = {};
+  const icons = dict();
   list.forEach((c) => { icons[c.category] = iconFor(c.category, overrides); });
   return json({ phase, challenges: list, icons, locked });
 }
@@ -286,7 +294,8 @@ async function register(env, bust, b) {
   const lc = name.toLowerCase();
   const clash = await env.DB.prepare("SELECT uuid FROM users WHERE name_lc=? AND uuid<>?").bind(lc, uuid).first();
   if (clash) return err("username taken", 409);
-  const exists = await env.DB.prepare("SELECT uuid FROM users WHERE uuid=?").bind(uuid).first();
+  const exists = await env.DB.prepare("SELECT name FROM users WHERE uuid=?").bind(uuid).first();
+  if (exists && exists.name === name) return json({ ok: true, name }); // nothing changed: no write, no cache bust
   if (!exists) {
     // access code only gates first-time join, not renaming an already-registered player
     const required = await joinCode(env);
@@ -318,6 +327,10 @@ const deleteUser = (env, uuid) =>
 async function unregister(env, bust, b) {
   const uuid = String(b.uuid ?? "");
   if (!PLAYER_ID_RE.test(uuid)) return err("bad player id");
+  // Leaving deletes the player's attempt counters and frees their seat, so allowing it mid-event let a script loop
+  // register -> guess -> unregister for unlimited guesses with no cooldown. An admin can still remove anyone.
+  // (After the end, rejoining makes you a late joiner, who can't submit or see hints, so the loop gains nothing there.)
+  if ((await phaseOf(env, Date.now())) === "live") return err("you can't remove yourself while the event is live; ask the organiser", 403);
   await deleteUser(env, uuid);
   await bust();
   return json({ ok: true });
@@ -326,12 +339,14 @@ async function unregister(env, bust, b) {
 async function submit(env, bust, b) {
   const uuid = String(b.uuid ?? ""), cid = String(b.challenge_id ?? "");
   if (!PLAYER_ID_RE.test(uuid) || !ID_RE.test(cid)) return err("bad request");
-  if (!(await env.DB.prepare("SELECT uuid FROM users WHERE uuid=?").bind(uuid).first())) return err("register a username first", 403);
+  const u = await env.DB.prepare("SELECT created_ms FROM users WHERE uuid=?").bind(uuid).first();
+  if (!u) return err("register a username first", 403);
   const ch = await env.DB.prepare("SELECT * FROM challenges WHERE id=? AND active=1").bind(cid).first();
   if (!ch) return err("no such challenge", 404);
   const now = Date.now();
-  const phase = await phaseOf(env, now);
+  const { phase, end } = await eventPhase(env, now);
   if (phase === "pre" || phase === "unset") return err("event not started", 403);
+  if (phase === "post" && u.created_ms > end) return err(LATE_MSG, 403);
   if (await env.DB.prepare("SELECT 1 FROM solves WHERE uuid=? AND challenge_id=?").bind(uuid, cid).first()) return err("already solved", 409);
 
   // Atomic attempt claim: the UPDATE itself enforces max-attempts and the cooldown, so parallel
@@ -368,14 +383,16 @@ async function submit(env, bust, b) {
 async function buyHint(env, bust, b) {
   const uuid = String(b.uuid ?? ""), cid = String(b.challenge_id ?? "");
   if (!PLAYER_ID_RE.test(uuid) || !ID_RE.test(cid)) return err("bad request");
-  const phase = await phaseOf(env, Date.now());
+  const { phase, end } = await eventPhase(env, Date.now());
   if (phase === "pre" || phase === "unset") return err("event not started", 403); // ids are guessable, so hints must not leak before the start
-  if (!(await env.DB.prepare("SELECT uuid FROM users WHERE uuid=?").bind(uuid).first())) return err("register a username first", 403);
+  const u = await env.DB.prepare("SELECT created_ms FROM users WHERE uuid=?").bind(uuid).first();
+  if (!u) return err("register a username first", 403);
+  if (phase === "post" && u.created_ms > end) return err(LATE_MSG, 403); // same rule as the question text in getChallenges
   const ch = await env.DB.prepare("SELECT hint,hint_cost FROM challenges WHERE id=? AND active=1").bind(cid).first();
   if (!ch || !ch.hint) return err("no hint", 404);
   if (phase === "post") return json({ hint: ch.hint, cost: 0 }); // free after the event; nothing recorded, so no score change
-  await env.DB.prepare("INSERT OR IGNORE INTO hint_unlocks(uuid,challenge_id) VALUES(?,?)").bind(uuid, cid).run();
-  await bust();
+  const ins = await env.DB.prepare("INSERT OR IGNORE INTO hint_unlocks(uuid,challenge_id) VALUES(?,?)").bind(uuid, cid).run();
+  if (ins.meta.changes) await bust(); // re-fetching an unlocked hint changes nothing, so it must not bust the cache
   return json({ hint: ch.hint, cost: ch.hint_cost });
 }
 
@@ -441,6 +458,13 @@ async function adminChallenges(env, bust, body) {
   for (let i = 0; i < stmts.length; i += 25) await env.DB.batch(stmts.slice(i, i + 25));
   await bust();
   return json({ upserted: stmts.length, skipped });
+}
+
+async function adminRemoveUser(env, bust, uuid) { // unlike /unregister, allowed while the event is live
+  if (!PLAYER_ID_RE.test(uuid)) return err("bad player id");
+  await deleteUser(env, uuid);
+  await bust();
+  return json({ ok: true });
 }
 
 async function adminDeleteChallenge(env, bust, id) {
@@ -563,7 +587,7 @@ async function admin(req, env, bust, p, body) {
   }
   if (m === "GET" && p === "/admin/users") return await adminUsers(env);
   if (m === "POST" && p === "/admin/user/rename") return await adminRenameUser(env, bust, body);
-  if (m === "DELETE" && p.startsWith("/admin/user/")) return await unregister(env, bust, { uuid: decodeURIComponent(p.slice("/admin/user/".length)) });
+  if (m === "DELETE" && p.startsWith("/admin/user/")) return await adminRemoveUser(env, bust, decodeURIComponent(p.slice("/admin/user/".length)));
   if (m === "POST" && p === "/admin/reset") return await adminReset(env, bust);
   if (m === "POST" && p === "/admin/event") return await adminEvent(env, bust, body);
   if (m === "GET" && p === "/admin/export") return await adminExport(env);
@@ -600,6 +624,12 @@ async function admin(req, env, bust, p, body) {
 // join / solve / rename shows up immediately; browsers always get no-store so a refetch is never stale.
 const cacheKey = (req, path) => new Request(new URL("/api" + path, req.url).href);
 const CACHED = ["/leaderboard", "/timeline"];
+// Joins, renames and self-removals are unlimited, so a loop of them could turn every player's poll into a cache
+// miss (a full D1 recompute). Their busts are therefore rate-limited per isolate. A skipped bust only means the
+// edge copy (max-age 5 s) is a few seconds stale. Solves and hint unlocks happen at most once per player per
+// challenge, so they always bust.
+const IDENTITY_BUST_MS = 2000;
+let lastIdentityBust = 0;
 
 async function cachedJson(req, ctx, path, produce) {
   const key = cacheKey(req, path);
@@ -614,6 +644,12 @@ async function handle(req, env, ctx) {
   const p = new URL(req.url).pathname.replace(/^\/api/, "") || "/";
   const m = req.method;
   const bust = () => Promise.all(CACHED.map((x) => caches.default.delete(cacheKey(req, x))));
+  const identityBust = () => {
+    const t = Date.now();
+    if (t - lastIdentityBust < IDENTITY_BUST_MS) return Promise.resolve();
+    lastIdentityBust = t;
+    return bust();
+  };
 
   let body = {};
   if (m === "POST") {
@@ -635,8 +671,8 @@ async function handle(req, env, ctx) {
     if (p === "/solutions") return await getSolutions(req, env);
   }
   if (m === "POST") {
-    if (p === "/register" || p === "/rename") return await register(env, bust, body);
-    if (p === "/unregister") return await unregister(env, bust, body);
+    if (p === "/register" || p === "/rename") return await register(env, identityBust, body);
+    if (p === "/unregister") return await unregister(env, identityBust, body);
     if (p === "/submit") return await submit(env, bust, body);
     if (p === "/hint") return await buyHint(env, bust, body);
   }
