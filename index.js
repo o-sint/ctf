@@ -49,50 +49,40 @@ function renderIdbar(){
     $("#editName").onclick=openEditModal;
     $("#delName").onclick=removeMe;
   }else{
-    bar.innerHTML=`<div class="joinStack">
-        <div class="row" style="gap:6px"><input type="text" id="nameIn" placeholder="pick a username" maxlength="24" />
-        <button id="joinBtn" class="primary">Join</button></div>
-        <input type="email" id="emailIn" placeholder="email (optional)" maxlength="120" />
-        <span class="sub">winner? you'll need this to be notified — optional</span>
-        <span class="sub" id="joinMsg"></span>
-      </div>`;
-    $("#joinBtn").onclick=()=>startJoin($("#nameIn").value,$("#emailIn").value);
-    $("#nameIn").onkeydown=(e)=>{if(e.key==="Enter")startJoin($("#nameIn").value,$("#emailIn").value);};
-    $("#emailIn").onkeydown=(e)=>{if(e.key==="Enter")startJoin($("#nameIn").value,$("#emailIn").value);};
+    bar.innerHTML=`<button id="joinBtn" class="primary">Join</button>`;
+    $("#joinBtn").onclick=()=>openJoinModal();
   }
 }
-function startJoin(v,email){
-  const name=(v||"").trim(); if(!name) return;
-  if(STATE && STATE.code_required) openCodeModal(name,email);
-  else promptName(name,"","",email);
-}
-function openCodeModal(name,email){
+function openJoinModal(note){
+  const codeRequired=!!(STATE && STATE.code_required);
   const card=$("#modalCard");
   card.innerHTML=`
     <span class="x" id="close" role="button" tabindex="0" aria-label="Close">✕</span>
-    <h2>Access code</h2>
-    <div class="code-sub">Enter the code to join as <b>${esc(name)}</b>.</div>
-    <div class="row code-sub"><input type="text" id="codeModalIn" placeholder="access code" autocomplete="off"/>
-      <button class="primary" id="codeModalBtn">Join</button></div>
-    <div class="msg" id="codeModalMsg"></div>`;
+    <h2>Join</h2>
+    ${codeRequired?`<div class="code-sub">Access code</div>
+    <div class="row code-sub"><input type="text" id="joinCodeIn" placeholder="access code" autocomplete="off"/></div>`:""}
+    <div class="code-sub">Username</div>
+    <div class="row code-sub"><input type="text" id="joinNameIn" maxlength="24" placeholder="pick a username"/></div>
+    <div class="code-sub">Email (optional — so we can notify you if you win)</div>
+    <div class="row code-sub"><input type="email" id="joinEmailIn" maxlength="120" placeholder="email"/></div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="joinSubmitBtn">Join</button></div>
+    <div class="msg${note?" bad":""}" id="joinModalMsg">${note?esc(note):""}</div>`;
   $("#close").onclick=closeModal;
-  const submit=()=>promptName(name,$("#codeModalIn").value,"#codeModalMsg",email);
-  $("#codeModalBtn").onclick=submit;
-  $("#codeModalIn").onkeydown=(e)=>{if(e.key==="Enter")submit();};
+  const submit=()=>doJoin($("#joinNameIn").value,codeRequired?$("#joinCodeIn").value:"",$("#joinEmailIn").value);
+  $("#joinSubmitBtn").onclick=submit;
+  card.querySelectorAll("input").forEach(inp=>inp.onkeydown=(e)=>{if(e.key==="Enter")submit();});
   openModal();
-  $("#codeModalIn").focus();
+  (codeRequired?$("#joinCodeIn"):$("#joinNameIn")).focus();
 }
-async function promptName(v,code,errTarget,email){
-  const name=(v||"").trim(); if(!name) return;
+async function doJoin(v,code,email){
+  const name=(v||"").trim();
+  if(!name){ const m=$("#joinModalMsg"); m.className="msg bad"; m.textContent="Pick a username."; return; }
   try{
-    const body={uuid:UUID,name,code:code||""};
-    if(email!==undefined) body.email=(email||"").trim();
-    const j=await api("/register",{method:"POST",body:JSON.stringify(body)});
+    const j=await api("/register",{method:"POST",body:JSON.stringify({uuid:UUID,name,code:code||"",email:(email||"").trim()})});
     NAME=j.name; store.set(nameKey,NAME); renderIdbar(); loadBoard().catch(()=>{}); CH_SIG=""; loadChallenges().catch(()=>{});
-    if(errTarget) closeModal();
+    closeModal();
   }catch(e){
-    const m=errTarget?$(errTarget):$("#joinMsg");
-    if(m){m.textContent=e.message;m.className=(errTarget?"msg":"sub")+" bad";} else alert(e.message);
+    const m=$("#joinModalMsg"); m.className="msg bad"; m.textContent=e.message;
   }
 }
 async function openEditModal(){
@@ -129,8 +119,8 @@ async function removeMe(){
 }
 function forgetIdentity(note){
   NAME=""; store.del(nameKey); BOARD_SIG=""; CH_SIG=""; renderIdbar(); loadChallenges().catch(()=>{});
-  if(note){ const m=$("#joinMsg"); if(m){ m.textContent=note; m.className="sub bad"; } }
   loadBoard().catch(()=>{});
+  if(note) openJoinModal(note);
 }
 // Reconcile with the server so an admin rename/removal or a scoreboard reset can't leave a player stuck on a dead identity.
 // Called only when our name is missing from the scoreboard (that's what a rename/removal/reset looks like), not on a timer.
@@ -355,7 +345,7 @@ function openJoinNudge(){
     <div class="row code-sub"><button class="primary" id="nudgeGo">Pick a username</button></div>`}`;
   $("#close").onclick=closeModal;
   const go=$("#nudgeGo");
-  if(go) go.onclick=()=>{ closeModal(); window.scrollTo({top:0,behavior:"smooth"}); const n=$("#nameIn"); if(n) n.focus(); };
+  if(go) go.onclick=()=>{ closeModal(); openJoinModal(); };
   openModal();
   (go||$("#close")).focus();
 }
@@ -440,7 +430,7 @@ async function doSubmit(id){
   }catch(e){
     const d=e.data||{}; m.className="msg bad";
     if(e.status===403 && /register/i.test(e.message)){
-      if(!NAME) showNeedNamePopup(); else { forgetIdentity("Your username was removed. Pick one again."); closeModal(); }
+      if(!NAME) showNeedNamePopup(); else { closeModal(); forgetIdentity("Your username was removed. Pick one again."); }
       return;
     }
     if(d.attempts_left!==undefined && att) att.textContent=d.attempts_left+" attempt(s) left";
@@ -455,7 +445,7 @@ async function doHint(id){
     openChallenge(id); await loadBoard();
   }catch(e){
     if(e.status===403 && /register/i.test(e.message)){
-      if(!NAME) showNeedNamePopup(); else { forgetIdentity("Your username was removed. Pick one again."); closeModal(); }
+      if(!NAME) showNeedNamePopup(); else { closeModal(); forgetIdentity("Your username was removed. Pick one again."); }
       return;
     }
     alert(e.message);
