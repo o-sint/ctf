@@ -98,6 +98,8 @@ function audit(req, action, extra = {}) {
 }
 // category icon: data:image/* URI or an https URL; anything else is refused instead of stored
 const iconOK = (v) => typeof v === "string" && v.length <= 20000 && (/^data:image\/(svg\+xml|png|jpe?g|gif|webp|x-icon)[;,]/i.test(v) || (/^https:\/\/\S+$/i.test(v) && v.length <= 2000));
+// sponsor logo: same shape as a category icon, just one global image instead of many small ones, so a looser cap
+const logoOK = (v) => typeof v === "string" && v.length <= 300000 && (/^data:image\/(svg\+xml|png|jpe?g|gif|webp|x-icon)[;,]/i.test(v) || (/^https:\/\/\S+$/i.test(v) && v.length <= 2000));
 
 // ---------- config / phase ----------
 async function cfg(env, key, def = null) {
@@ -205,7 +207,7 @@ const getLeaderboard = async (env) => (await getScoreboard(env)).board;
 async function getState(env) {
   const now = Date.now();
   // one D1 query instead of six (this endpoint is polled by every open tab)
-  const c = await getConfig(env, ["event_name", "event_start", "event_end", "join_code"]);
+  const c = await getConfig(env, ["event_name", "event_start", "event_end", "join_code", "sponsor_logo"]);
   const start = Number(cfgGet(c, "event_start", 0));
   const end = Number(cfgGet(c, "event_end", 0));
   return json({
@@ -214,6 +216,7 @@ async function getState(env) {
     end,
     now, phase: phaseFrom(start, end, now),
     code_required: !!String(cfgGet(c, "join_code", "") || "").trim(),
+    sponsor_logo: cfgGet(c, "sponsor_logo", "") || "",
   });
 }
 
@@ -621,6 +624,15 @@ async function admin(req, env, bust, p, body) {
     const code = String(body.code ?? "").trim().slice(0, 64);
     await setCfg(env, "join_code", code);
     return json({ ok: true, code });
+  }
+  if (m === "GET" && p === "/admin/sponsor-logo") {
+    return json({ logo: await cfg(env, "sponsor_logo", "") });
+  }
+  if (m === "POST" && p === "/admin/sponsor-logo") {
+    const logo = String(body.logo ?? "").trim();
+    if (logo && !logoOK(logo)) return err("logo must be a data:image/... URI (or an https URL), max ~220 KB");
+    await setCfg(env, "sponsor_logo", logo);
+    return json({ ok: true, logo });
   }
   return err("not found", 404);
 }

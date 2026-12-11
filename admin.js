@@ -55,7 +55,7 @@ $("#bootBtn").onclick=async()=>{
 };
 
 async function loadAll(){
-  loadState().catch(()=>{}); loadChallenges().catch(()=>{}); loadUsers().catch(()=>{}); loadJoinCode();
+  loadState().catch(()=>{}); loadChallenges().catch(()=>{}); loadUsers().catch(()=>{}); loadJoinCode(); loadSponsorLogo();
   // countdown ticks locally; /state is re-read once a minute and only while the tab is visible
   if(!loadAll.started){ loadAll.started=true;
     setInterval(paintEvNow,1000);
@@ -64,6 +64,59 @@ async function loadAll(){
 async function loadJoinCode(){
   try{ const j=await api("/admin/join-code"); $("#joinCode").value=j.code||""; }catch(e){}
 }
+function showLogoPreview(v){
+  const img=$("#logoPreview");
+  if(v){ img.src=v; img.style.display="inline-block"; } else { img.removeAttribute("src"); img.style.display="none"; }
+}
+async function loadSponsorLogo(){
+  try{ const j=await api("/admin/sponsor-logo"); showLogoPreview(j.logo||""); }catch(e){}
+}
+// Resize client-side before upload: keeps the stored value (and every /state response) small
+// regardless of how big the source file is. Goes through a data: URL (not a blob: URL) since
+// the page's CSP only allows img-src 'self' data: https:.
+function resizeLogo(file){
+  return new Promise((resolve,reject)=>{
+    const r=new FileReader();
+    r.onload=()=>{
+      const img=new Image();
+      img.onload=()=>{
+        const maxH=160, scale=Math.min(1,maxH/img.height);
+        const w=Math.max(1,Math.round(img.width*scale)), h=Math.max(1,Math.round(img.height*scale));
+        const cv=document.createElement("canvas"); cv.width=w; cv.height=h;
+        cv.getContext("2d").drawImage(img,0,0,w,h);
+        resolve(cv.toDataURL("image/png"));
+      };
+      img.onerror=()=>reject(new Error("could not read image"));
+      img.src=r.result;
+    };
+    r.onerror=()=>reject(new Error("could not read file"));
+    r.readAsDataURL(file);
+  });
+}
+let PENDING_LOGO="";
+$("#logoFile").onchange=async()=>{
+  const f=$("#logoFile").files[0]; if(!f) return;
+  try{
+    PENDING_LOGO=await resizeLogo(f);
+    showLogoPreview(PENDING_LOGO);
+    $("#logoMsg").className="msg"; $("#logoMsg").textContent="Preview ready — click Save logo to publish.";
+  }catch(e){ $("#logoMsg").className="msg bad"; $("#logoMsg").textContent=e.message; }
+};
+$("#logoSave").onclick=async()=>{
+  if(!PENDING_LOGO){ $("#logoMsg").className="msg bad"; $("#logoMsg").textContent="Choose a file first."; return; }
+  try{
+    await api("/admin/sponsor-logo",{method:"POST",body:JSON.stringify({logo:PENDING_LOGO})});
+    $("#logoMsg").className="msg ok"; $("#logoMsg").textContent="Saved. Live on the player page.";
+    PENDING_LOGO=""; $("#logoFile").value="";
+  }catch(e){ $("#logoMsg").className="msg bad"; $("#logoMsg").textContent=e.message; }
+};
+$("#logoClear").onclick=async()=>{
+  try{
+    await api("/admin/sponsor-logo",{method:"POST",body:JSON.stringify({logo:""})});
+    PENDING_LOGO=""; $("#logoFile").value=""; showLogoPreview("");
+    $("#logoMsg").className="msg ok"; $("#logoMsg").textContent="Removed.";
+  }catch(e){ $("#logoMsg").className="msg bad"; $("#logoMsg").textContent=e.message; }
+};
 $("#joinCodeSave").onclick=async()=>{
   try{
     const j=await api("/admin/join-code",{method:"POST",body:JSON.stringify({code:$("#joinCode").value.trim()})});

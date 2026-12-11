@@ -129,6 +129,9 @@ async function loadState(){
   STATE=await api("/state");
   OFFSET=STATE.now-Date.now();
   $("#evname").textContent=STATE.name||"(unnamed event)";
+  const lg=$("#sponsorLogo");
+  if(STATE.sponsor_logo){ lg.src=STATE.sponsor_logo; lg.style.display="inline-block"; }
+  else{ lg.removeAttribute("src"); lg.style.display="none"; }
   paintClock(); // a phase change this reveals (e.g. "End now") is picked up by tick()
 }
 // The 1 Hz clock runs locally (no network). A phase flip (start/end) reloads the challenges and the board: 2 calls.

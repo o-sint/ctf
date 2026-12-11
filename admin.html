@@ -100,6 +100,15 @@
         <div class="row"><input type="text" id="joinCode" placeholder="e.g. osintctf" style="max-width:220px"/>
           <button id="joinCodeSave">Save code</button></div>
         <div class="msg" id="joinCodeMsg"></div>
+
+        <label style="margin-top:14px">Sponsor logo (shown next to the title on the player page)</label>
+        <div class="row">
+          <img id="logoPreview" alt="" style="display:none;height:32px;max-width:200px;border-radius:4px;background:var(--panel2)"/>
+          <input type="file" id="logoFile" accept="image/*" style="width:auto"/>
+          <button class="primary" id="logoSave">Save logo</button>
+          <button class="danger" id="logoClear">Remove</button>
+        </div>
+        <div class="msg" id="logoMsg"></div>
       </div>
 
       <div class="panel">
