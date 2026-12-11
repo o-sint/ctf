@@ -289,12 +289,15 @@ async function loadUsers(){
   j.users.forEach(u=>{
     const row=document.createElement("div");
     row.className="prow";
-    row.innerHTML=`<span>${esc(u.name)}</span>
+    row.innerHTML=`<span>${esc(u.name)}${u.email?`<br><span class="emailTag" data-email="${esc(u.email)}" title="Click to copy">${esc(u.email)}</span>`:""}</span>
       <span class="row" style="gap:4px">
         <button class="iconbtn" title="Rename" data-r="${esc(u.uuid)}" data-n="${esc(u.name)}">✏️</button>
         <button class="iconbtn danger" title="Remove" data-x="${esc(u.uuid)}">🗑</button>
       </span>`;
     tb.appendChild(row);
+  });
+  tb.querySelectorAll(".emailTag").forEach(el=>el.onclick=async()=>{
+    try{ await navigator.clipboard.writeText(el.dataset.email); const orig=el.textContent; el.textContent="copied!"; setTimeout(()=>{el.textContent=el.dataset.email;},900); }catch(e){}
   });
   tb.querySelectorAll("[data-r]").forEach(b=>b.onclick=async()=>{
     const nn=prompt("New name for "+b.dataset.n+":",b.dataset.n); if(!nn)return;

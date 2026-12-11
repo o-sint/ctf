@@ -44,24 +44,29 @@ function renderIdbar(){
   const bar=$("#idbar");
   if(NAME){
     bar.innerHTML=`<span class="who">playing as: <b>${esc(NAME)}</b></span>
-      <button id="editName" class="ghost">Change name</button>
+      <button id="editName" class="ghost">Edit</button>
       <button id="delName" class="danger">Remove me</button>`;
-    $("#editName").onclick=()=>promptName(NAME);
+    $("#editName").onclick=openEditModal;
     $("#delName").onclick=removeMe;
   }else{
-    bar.innerHTML=`<input type="text" id="nameIn" placeholder="pick a username" maxlength="24" />
-      <button id="joinBtn" class="primary">Join</button>
-      <span class="sub" id="joinMsg"></span>`;
-    $("#joinBtn").onclick=()=>startJoin($("#nameIn").value);
-    $("#nameIn").onkeydown=(e)=>{if(e.key==="Enter")startJoin($("#nameIn").value);};
+    bar.innerHTML=`<div class="joinStack">
+        <div class="row" style="gap:6px"><input type="text" id="nameIn" placeholder="pick a username" maxlength="24" />
+        <button id="joinBtn" class="primary">Join</button></div>
+        <input type="email" id="emailIn" placeholder="email (optional)" maxlength="120" />
+        <span class="sub">winner? you'll need this to be notified — optional</span>
+        <span class="sub" id="joinMsg"></span>
+      </div>`;
+    $("#joinBtn").onclick=()=>startJoin($("#nameIn").value,$("#emailIn").value);
+    $("#nameIn").onkeydown=(e)=>{if(e.key==="Enter")startJoin($("#nameIn").value,$("#emailIn").value);};
+    $("#emailIn").onkeydown=(e)=>{if(e.key==="Enter")startJoin($("#nameIn").value,$("#emailIn").value);};
   }
 }
-function startJoin(v){
+function startJoin(v,email){
   const name=(v||"").trim(); if(!name) return;
-  if(STATE && STATE.code_required) openCodeModal(name);
-  else promptName(name);
+  if(STATE && STATE.code_required) openCodeModal(name,email);
+  else promptName(name,"","",email);
 }
-function openCodeModal(name){
+function openCodeModal(name,email){
   const card=$("#modalCard");
   card.innerHTML=`
     <span class="x" id="close" role="button" tabindex="0" aria-label="Close">✕</span>
@@ -71,22 +76,50 @@ function openCodeModal(name){
       <button class="primary" id="codeModalBtn">Join</button></div>
     <div class="msg" id="codeModalMsg"></div>`;
   $("#close").onclick=closeModal;
-  const submit=()=>promptName(name,$("#codeModalIn").value,"#codeModalMsg");
+  const submit=()=>promptName(name,$("#codeModalIn").value,"#codeModalMsg",email);
   $("#codeModalBtn").onclick=submit;
   $("#codeModalIn").onkeydown=(e)=>{if(e.key==="Enter")submit();};
   openModal();
   $("#codeModalIn").focus();
 }
-async function promptName(v,code,errTarget){
+async function promptName(v,code,errTarget,email){
   const name=(v||"").trim(); if(!name) return;
   try{
-    const j=await api("/register",{method:"POST",body:JSON.stringify({uuid:UUID,name,code:code||""})});
+    const body={uuid:UUID,name,code:code||""};
+    if(email!==undefined) body.email=(email||"").trim();
+    const j=await api("/register",{method:"POST",body:JSON.stringify(body)});
     NAME=j.name; store.set(nameKey,NAME); renderIdbar(); loadBoard().catch(()=>{}); CH_SIG=""; loadChallenges().catch(()=>{});
     if(errTarget) closeModal();
   }catch(e){
     const m=errTarget?$(errTarget):$("#joinMsg");
     if(m){m.textContent=e.message;m.className=(errTarget?"msg":"sub")+" bad";} else alert(e.message);
   }
+}
+async function openEditModal(){
+  let email="";
+  try{ const j=await api("/me",{headers:{"X-Player-Id":UUID}}); email=j.email||""; }catch(e){}
+  const card=$("#modalCard");
+  card.innerHTML=`
+    <span class="x" id="close" role="button" tabindex="0" aria-label="Close">✕</span>
+    <h2>Edit your info</h2>
+    <div class="code-sub">Username</div>
+    <div class="row code-sub"><input type="text" id="editNameIn" maxlength="24" value="${esc(NAME)}"/></div>
+    <div class="code-sub">Email (optional — so we can notify you if you win)</div>
+    <div class="row code-sub"><input type="email" id="editEmailIn" maxlength="120" value="${esc(email)}"/></div>
+    <div class="row" style="margin-top:14px"><button class="primary" id="editSaveBtn">Save</button></div>
+    <div class="msg" id="editMsg"></div>`;
+  $("#close").onclick=closeModal;
+  $("#editSaveBtn").onclick=async()=>{
+    const name=$("#editNameIn").value.trim(), em=$("#editEmailIn").value.trim();
+    if(!name){ const m=$("#editMsg"); m.className="msg bad"; m.textContent="Pick a username."; return; }
+    try{
+      const j=await api("/register",{method:"POST",body:JSON.stringify({uuid:UUID,name,email:em})});
+      NAME=j.name; store.set(nameKey,NAME); renderIdbar(); loadBoard().catch(()=>{}); CH_SIG=""; loadChallenges().catch(()=>{});
+      closeModal();
+    }catch(e){ const m=$("#editMsg"); m.className="msg bad"; m.textContent=e.message; }
+  };
+  openModal();
+  $("#editNameIn").focus();
 }
 async function removeMe(){
   if(!confirm("Remove your username and all your solves?")) return;
@@ -167,23 +200,23 @@ function renderBoard(j){
   $("#lbTotal").textContent=j.board.length?" ("+j.board.length+")":"";
   const sig=NAME+"|"+JSON.stringify(j.board);
   if(sig===BOARD_SIG) return; BOARD_SIG=sig; // nothing changed: skip the table rebuild
-  const tb1=$("#board1 tbody"), tb2=$("#board2 tbody");
-  tb1.innerHTML=""; tb2.innerHTML="";
+  const tb1=$("#board1 tbody"), tb2=$("#board2 tbody"), tb3=$("#board3 tbody");
+  tb1.innerHTML=""; tb2.innerHTML=""; tb3.innerHTML="";
   if(!j.board.length){
     tb1.innerHTML=`<tr><td colspan="3" class="sub" style="padding:14px">No players yet. Be the first — pick a username above.</td></tr>`;
-    $("#board2").style.display="none";
+    $("#board2").style.display="none"; $("#board3").style.display="none";
     return;
   }
-  $("#board2").style.display="";
-  const half=Math.ceil(j.board.length/2);
+  const third=Math.ceil(j.board.length/3);
   j.board.forEach((row,i)=>{
     const tr=document.createElement("tr");
     if(row.name===NAME) tr.className="me";
     const rc = i<3?("r"+(i+1)):"";
     tr.innerHTML=`<td class="rank ${rc}">${i+1}</td><td>${esc(row.name)}</td><td class="pts">${row.score}</td>`;
-    (i<half?tb1:tb2).appendChild(tr);
+    (i<third?tb1:i<third*2?tb2:tb3).appendChild(tr);
   });
   $("#board2").style.display=tb2.children.length?"":"none";
+  $("#board3").style.display=tb3.children.length?"":"none";
 }
 const SB_COLORS=["#37e0a0","#4aa3ff","#ffcf5c","#ff6b6b","#c792ea","#7fd1ff","#f78c6c","#82aaff","#c3e88d","#ff9cac"];
 function fmtTick(ms){ const d=new Date(ms); const p=n=>String(n).padStart(2,"0");

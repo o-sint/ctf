@@ -32,12 +32,13 @@
   .pill.post{color:var(--warn);border-color:var(--warn)}
 
   .idbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;margin-bottom:6px}
-  .idbar input[type=text]{padding:5px 8px;font-size:12px;max-width:140px}
+  .idbar input[type=text],.idbar input[type=email]{padding:5px 8px;font-size:12px;max-width:140px}
   .idbar button{padding:4px 9px;font-size:12px}
+  .joinStack{display:flex;flex-direction:column;gap:4px;align-items:flex-end}
   input,button{font-family:var(--mono);font-size:18px}
-  input[type=text]{background:var(--panel2);border:1px solid var(--line);color:var(--ink);
+  input[type=text],input[type=email]{background:var(--panel2);border:1px solid var(--line);color:var(--ink);
     padding:9px 11px;border-radius:8px;outline:none}
-  input[type=text]:focus{border-color:var(--acc2)}
+  input[type=text]:focus,input[type=email]:focus{border-color:var(--acc2)}
   button{cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--ink);
     padding:9px 13px;border-radius:8px}
   button:hover{border-color:var(--acc2)}
@@ -64,7 +65,7 @@
   .rank.r1::before{content:"🥇 "} .rank.r2::before{content:"🥈 "} .rank.r3::before{content:"🥉 "}
   .me td{background:rgba(55,224,160,.06)}
 
-  .boardGrid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .boardGrid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
   .boardGrid table{margin:0}
   @media(max-width:640px){.boardGrid{grid-template-columns:1fr}.brand img#sponsorLogo{height:2em}}
   .catgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:18px}
@@ -128,6 +129,7 @@
     <div id="boardWrap" class="boardGrid">
       <table id="board1"><thead><tr><th class="rank">#</th><th>Player</th><th class="pts">Points</th></tr></thead><tbody></tbody></table>
       <table id="board2"><thead><tr><th class="rank">#</th><th>Player</th><th class="pts">Points</th></tr></thead><tbody></tbody></table>
+      <table id="board3"><thead><tr><th class="rank">#</th><th>Player</th><th class="pts">Points</th></tr></thead><tbody></tbody></table>
     </div>
   </details>
 

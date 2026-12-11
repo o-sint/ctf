@@ -14,6 +14,8 @@ const ID_RE = /^[^\u0000-\u001f\u007f\/\\]{1,64}$/;   // challenge ids: anything
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{1,23}$/; // ASCII only: blocks homoglyph / bidi / zero-width spoofing; first char alnum also blocks CSV formula injection
 const RESERVED = new Set(["admin", "administrator", "root", "instructor", "moderator", "system"]);
 const NAME_MSG = "name must be 2-24 chars: letters, numbers, space . _ -";
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/; // loose on purpose: this is a contact hint for winners, not a verified identity
+const EMAIL_MSG = "enter a valid email, or leave it blank";
 const FAR_FUTURE = 4102444800000; // 2100-01-01
 const BIG = Number.MAX_SAFE_INTEGER;
 
@@ -87,6 +89,13 @@ function cleanName(raw, allowReserved = false) {
   if (!NAME_RE.test(n)) return null;
   if (!allowReserved && RESERVED.has(n.toLowerCase())) return null;
   return n;
+}
+// null = invalid, "" = blank (allowed: email is optional), otherwise the cleaned address
+function cleanEmail(raw) {
+  const e = String(raw ?? "").trim();
+  if (!e) return "";
+  if (e.length > 120 || !EMAIL_RE.test(e)) return null;
+  return e.toLowerCase();
 }
 // player id: header (preferred) or legacy ?uuid= query param (kept so an older cached page keeps working)
 function playerId(req) {
@@ -223,9 +232,9 @@ async function getState(env) {
 async function getMe(req, env) {
   const uuid = playerId(req);
   if (!uuid) return err("bad player id");
-  const u = await env.DB.prepare("SELECT name FROM users WHERE uuid=?").bind(uuid).first();
+  const u = await env.DB.prepare("SELECT name, email FROM users WHERE uuid=?").bind(uuid).first();
   // `registered:false` is what the page keys on (a bare 404 from an older Worker must never wipe a player's identity)
-  return u ? json({ name: u.name, registered: true }) : err("not registered", 404, { registered: false });
+  return u ? json({ name: u.name, email: u.email || "", registered: true }) : err("not registered", 404, { registered: false });
 }
 
 // /leaderboard and /timeline are what older cached copies of the page poll; both are now cut from getScoreboard.
@@ -300,11 +309,18 @@ async function register(env, bust, b) {
   if (!PLAYER_ID_RE.test(uuid)) return err("bad player id");
   const name = cleanName(b.name);
   if (!name) return err(NAME_MSG);
+  const emailGiven = Object.prototype.hasOwnProperty.call(b, "email");
+  let email = "";
+  if (emailGiven) {
+    email = cleanEmail(b.email);
+    if (email === null) return err(EMAIL_MSG);
+  }
   const lc = name.toLowerCase();
   const clash = await env.DB.prepare("SELECT uuid FROM users WHERE name_lc=? AND uuid<>?").bind(lc, uuid).first();
   if (clash) return err("username taken", 409);
-  const exists = await env.DB.prepare("SELECT name FROM users WHERE uuid=?").bind(uuid).first();
-  if (exists && exists.name === name) return json({ ok: true, name }); // nothing changed: no write, no cache bust
+  const exists = await env.DB.prepare("SELECT name, email FROM users WHERE uuid=?").bind(uuid).first();
+  if (!emailGiven) email = exists ? (exists.email || "") : ""; // a bare rename (no email field sent) keeps whatever email is on file
+  if (exists && exists.name === name && (exists.email || "") === email) return json({ ok: true, name, email }); // nothing changed: no write, no cache bust
   if (!exists) {
     // access code only gates first-time join, not renaming an already-registered player
     const required = await joinCode(env);
@@ -315,14 +331,14 @@ async function register(env, bust, b) {
     if (n >= (Number(env.MAX_USERS) || 1000)) return err("event is full", 403);
   }
   try {
-    if (exists) await env.DB.prepare("UPDATE users SET name=?, name_lc=? WHERE uuid=?").bind(name, lc, uuid).run();
-    else await env.DB.prepare("INSERT INTO users(uuid,name,name_lc,created_ms) VALUES(?,?,?,?)").bind(uuid, name, lc, Date.now()).run();
+    if (exists) await env.DB.prepare("UPDATE users SET name=?, name_lc=?, email=? WHERE uuid=?").bind(name, lc, email, uuid).run();
+    else await env.DB.prepare("INSERT INTO users(uuid,name,name_lc,email,created_ms) VALUES(?,?,?,?,?)").bind(uuid, name, lc, email, Date.now()).run();
   } catch (e) {
     if (/UNIQUE/i.test(String(e.message))) return err("username taken", 409); // lost a race with another player
     throw e;
   }
   await bust();
-  return json({ ok: true, name });
+  return json({ ok: true, name, email });
 }
 
 const deleteUser = (env, uuid) =>
@@ -496,7 +512,7 @@ async function adminListChallenges(env) {
 }
 
 async function adminUsers(env) {
-  const rows = (await env.DB.prepare("SELECT uuid,name,created_ms FROM users ORDER BY created_ms").all()).results;
+  const rows = (await env.DB.prepare("SELECT uuid,name,email,created_ms FROM users ORDER BY created_ms").all()).results;
   return json({ users: rows });
 }
 

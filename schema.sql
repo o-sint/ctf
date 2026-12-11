@@ -1,5 +1,7 @@
 -- OSINT CTF — D1 schema
 -- Apply: wrangler d1 execute osint_ctf --file=./schema.sql --remote
+-- CREATE TABLE IF NOT EXISTS won't add new columns to an already-created table — on an existing
+-- database, run the matching ALTER TABLE by hand once (e.g. ALTER TABLE users ADD COLUMN email TEXT;).
 
 CREATE TABLE IF NOT EXISTS config (
   key   TEXT PRIMARY KEY,
@@ -28,6 +30,7 @@ CREATE TABLE IF NOT EXISTS users (
   uuid       TEXT PRIMARY KEY,   -- client-generated, the real identity
   name       TEXT NOT NULL,      -- mutable display label
   name_lc    TEXT NOT NULL UNIQUE,
+  email      TEXT,               -- optional; admin-visible only, for contacting winners
   created_ms INTEGER NOT NULL
 );
 
